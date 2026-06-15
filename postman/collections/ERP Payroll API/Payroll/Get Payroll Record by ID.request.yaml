@@ -1,0 +1,8 @@
+$kind: http-request
+description: Retrieve a specific payroll record by its unique ID.
+url: '{{baseUrl}}/api/v2/payroll/:id'
+method: GET
+pathVariables:
+  - key: id
+    value: pay-001
+order: 2000

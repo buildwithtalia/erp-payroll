@@ -1,0 +1,6 @@
+name: Payroll Development
+values:
+  - key: baseUrl
+    value: 'http://localhost:3012'
+  - key: authToken
+    value: ''

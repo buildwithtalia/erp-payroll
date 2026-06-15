@@ -1,0 +1,20 @@
+$kind: http-request
+description: Retrieve a paginated list of all payroll records. Optionally filter by status or employeeId.
+url: '{{baseUrl}}/api/v2/payroll'
+method: GET
+queryParams:
+  - key: page
+    value: '1'
+    description: Page number (1-indexed)
+  - key: limit
+    value: '20'
+    description: Items per page
+  - key: status
+    value: ''
+    description: 'Filter: pending, approved, paid'
+    disabled: true
+  - key: employeeId
+    value: ''
+    description: Filter by employee ID
+    disabled: true
+order: 1000
