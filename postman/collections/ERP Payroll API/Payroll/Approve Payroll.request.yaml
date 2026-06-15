@@ -1,0 +1,8 @@
+$kind: http-request
+description: Approve a pending payroll record, marking it ready for payment disbursement.
+url: '{{baseUrl}}/api/v2/payroll/:id/approve'
+method: POST
+pathVariables:
+  - key: id
+    value: pay-001
+order: 5000
