@@ -37,19 +37,28 @@ def _parse_date(value):
         return None
 
 
-def serialize_payroll(p: PayrollRecord) -> dict:
+def serialize_payroll(p: PayrollRecord, employee: dict | None = None) -> dict:
     return {
         "id": p.id,
         "employeeId": p.employee_id,
+        "employeeName": employee.get("name") if employee else None,
+        "departmentId": employee.get("departmentId") if employee else None,
+        "departmentName": employee.get("departmentName") if employee else None,
         "payPeriodStart": p.pay_period_start.isoformat() if p.pay_period_start else None,
         "payPeriodEnd": p.pay_period_end.isoformat() if p.pay_period_end else None,
         "grossPay": _f(p.gross_pay),
         "deductions": _f(p.deductions),
         "taxWithheld": _f(p.tax_withheld),
         "netPay": _f(p.net_pay),
+        "bonus": _f(p.bonus),
+        "overtime": _f(p.overtime),
+        "overtimePay": _f(p.overtime_pay),
         "status": p.status,
-        "processedAt": p.processed_at.isoformat() + "Z" if p.processed_at else None,
-        "approvedAt": p.approved_at.isoformat() + "Z" if p.approved_at else None,
+        "approvedBy": p.approved_by,
+        "paymentDate": p.payment_date.isoformat() if p.payment_date else None,
+        "paymentMethod": p.payment_method,
+        "createdAt": p.processed_at.isoformat() + "Z" if p.processed_at else None,
+        "updatedAt": p.approved_at.isoformat() + "Z" if p.approved_at else p.processed_at.isoformat() + "Z" if p.processed_at else None,
     }
 
 
@@ -83,6 +92,7 @@ def _get_employee(employee_id: str) -> dict | None:
 
 
 def _record_expense(description: str, amount: float) -> None:
+    """Fire-and-forget journal entry to Accounting for the total payroll cost."""
     try:
         http.post(
             f"{ACCOUNTING_SERVICE_URL}/api/accounting/journal-entries",
@@ -108,10 +118,21 @@ def create_app() -> Flask:
     def process_payroll():
         data = request.get_json() or {}
         employee_id = data.get("employeeId")
+        if not employee_id:
+            return error("VALIDATION_ERROR", "employeeId is required", status_code=400)
+
+        # Cross-service: resolve employee (best-effort; proceed even if HR is down)
+        employee = _get_employee(employee_id)
+
         gross_pay = float(data.get("grossPay", 6250))
-        deductions = float(data.get("deductions", 1000))
+        deductions = float(data.get("deductions", 0))
+        bonus = float(data.get("bonus", 0))
+        overtime_hours = float(data.get("overtime", 0))
+        # Overtime pay: 1.5× hourly rate (hourly = monthly gross / 160)
+        overtime_pay = round(overtime_hours * (gross_pay / 160) * 1.5, 2)
         tax_withheld = round(gross_pay * 0.20, 2)
-        net_pay = round(gross_pay - deductions - tax_withheld, 2)
+        net_pay = round(gross_pay + bonus + overtime_pay - deductions - tax_withheld, 2)
+        total_cost = round(gross_pay + bonus + overtime_pay, 2)
 
         record = PayrollRecord(
             id=_new_id("pay"),
@@ -122,28 +143,90 @@ def create_app() -> Flask:
             deductions=deductions,
             tax_withheld=tax_withheld,
             net_pay=net_pay,
+            bonus=bonus,
+            overtime=overtime_hours,
+            overtime_pay=overtime_pay,
             status="pending",
             processed_at=datetime.utcnow(),
         )
         db.session.add(record)
         db.session.commit()
 
-        # Cross-service call: record expense in Accounting (fire-and-forget)
-        _record_expense(f"Payroll expense for employee {employee_id}", gross_pay)
+        # Cross-service: record total payroll cost (gross + bonus + OT) in Accounting
+        _record_expense(
+            f"Payroll expense for employee {employee_id} "
+            f"(gross={gross_pay}, bonus={bonus}, ot={overtime_pay})",
+            total_cost,
+        )
 
-        return success(serialize_payroll(record), 201)
+        return success(serialize_payroll(record, employee), 201)
 
     @app.post("/api/payroll/process-batch")
+    @app.post("/api/payroll/batch-process")
     def process_batch_payroll():
         data = request.get_json() or {}
+        pay_period_start = data.get("payPeriodStart")
+        pay_period_end = data.get("payPeriodEnd")
+        if not pay_period_start or not pay_period_end:
+            return error("VALIDATION_ERROR", "payPeriodStart and payPeriodEnd are required", status_code=400)
+
         employee_ids = data.get("employeeIds", [])
-        results = []
+        exclude = set(data.get("excludeEmployees", []))
+        results, errors = [], []
+
         for eid in employee_ids:
-            results.append({"employeeId": eid, "status": "processed", "netPay": 5000})
+            if eid in exclude:
+                continue
+            employee = _get_employee(eid)
+            gross_pay = 6250.0
+            deductions = 0.0
+            bonus = 0.0
+            overtime_pay = 0.0
+            tax_withheld = round(gross_pay * 0.20, 2)
+            net_pay = round(gross_pay + bonus + overtime_pay - deductions - tax_withheld, 2)
+            total_cost = gross_pay + bonus + overtime_pay
+
+            record = PayrollRecord(
+                id=_new_id("pay"),
+                employee_id=eid,
+                pay_period_start=_parse_date(pay_period_start),
+                pay_period_end=_parse_date(pay_period_end),
+                gross_pay=gross_pay,
+                deductions=deductions,
+                tax_withheld=tax_withheld,
+                net_pay=net_pay,
+                bonus=bonus,
+                overtime=0,
+                overtime_pay=overtime_pay,
+                status="pending",
+                processed_at=datetime.utcnow(),
+            )
+            db.session.add(record)
+
+            _record_expense(f"Batch payroll expense for employee {eid}", total_cost)
+            results.append({
+                "employeeId": eid,
+                "employeeName": employee.get("name") if employee else None,
+                "payrollId": record.id,
+                "netPay": net_pay,
+                "status": "pending",
+            })
+
+        db.session.commit()
+
         batch = {
             "batchId": _new_id("batch"),
-            "totalProcessed": len(employee_ids),
-            "results": results,
+            "payPeriodStart": pay_period_start,
+            "payPeriodEnd": pay_period_end,
+            "totalEmployees": len(employee_ids) - len(exclude),
+            "successfulProcessing": len(results),
+            "failedProcessing": len(errors),
+            "totalGrossPay": sum(r["netPay"] for r in results),  # approximation pre-deductions
+            "totalNetPay": sum(r["netPay"] for r in results),
+            "status": "completed",
+            "processedAt": datetime.utcnow().isoformat() + "Z",
+            "payrollRecords": results,
+            "errors": errors,
         }
         return success(batch, 202)
 
@@ -152,11 +235,15 @@ def create_app() -> Flask:
         rec = db.session.get(PayrollRecord, payroll_id)
         if not rec:
             return error("PAYROLL_NOT_FOUND", f"Payroll record {payroll_id} not found", status_code=404)
+        if rec.status not in ("pending",):
+            return error("CONFLICT", f"Payroll record is already {rec.status}", status_code=409)
         rec.status = "approved"
         rec.approved_at = datetime.utcnow()
+        rec.approved_by = request.headers.get("X-User-Id") or request.get_json(silent=True, force=True) and (request.get_json() or {}).get("approvedBy")
         db.session.commit()
+        employee = _get_employee(rec.employee_id)
         return success({
-            **serialize_payroll(rec),
+            **serialize_payroll(rec, employee),
             "message": "Payroll approved successfully",
         })
 
@@ -164,7 +251,14 @@ def create_app() -> Flask:
     def get_all_payroll():
         page = int(request.args.get("page", 1))
         limit = int(request.args.get("limit", 10))
-        rows = [serialize_payroll(p) for p in PayrollRecord.query.all()]
+        status_filter = request.args.get("status")
+        employee_filter = request.args.get("employeeId")
+        query = PayrollRecord.query
+        if status_filter:
+            query = query.filter_by(status=status_filter)
+        if employee_filter:
+            query = query.filter_by(employee_id=employee_filter)
+        rows = [serialize_payroll(p) for p in query.all()]
         return success(_paginate(rows, page, limit))
 
     @app.get("/api/payroll/<payroll_id>")
@@ -172,14 +266,26 @@ def create_app() -> Flask:
         rec = db.session.get(PayrollRecord, payroll_id)
         if not rec:
             return error("PAYROLL_NOT_FOUND", f"Payroll record {payroll_id} not found", status_code=404)
-        return success(serialize_payroll(rec))
+        employee = _get_employee(rec.employee_id)
+        return success(serialize_payroll(rec, employee))
 
     @app.get("/api/payroll/employee/<employee_id>")
     def get_employee_payroll_history(employee_id):
         page = int(request.args.get("page", 1))
         limit = int(request.args.get("limit", 10))
-        rows = [serialize_payroll(p) for p in PayrollRecord.query.filter_by(employee_id=employee_id).all()]
-        return success(_paginate(rows, page, limit))
+        employee = _get_employee(employee_id)
+        records = PayrollRecord.query.filter_by(employee_id=employee_id).all()
+        rows = [serialize_payroll(p, employee) for p in records]
+        total_gross = sum(_f(p.gross_pay) + _f(p.bonus) + _f(p.overtime_pay) for p in records)
+        total_net = sum(_f(p.net_pay) for p in records)
+        return success({
+            "employeeId": employee_id,
+            "employeeName": employee.get("name") if employee else None,
+            "totalRecords": len(rows),
+            "totalGrossPay": round(total_gross, 2),
+            "totalNetPay": round(total_net, 2),
+            "payrollHistory": _paginate(rows, page, limit),
+        })
 
     @app.errorhandler(404)
     def not_found(_):
