@@ -15,6 +15,7 @@ import requests as http
 
 from shared.health import make_health_blueprint
 from shared.responses import success, error
+from shared import localization as l10n
 
 from db import db, init_db
 import models  # noqa: F401
@@ -28,6 +29,26 @@ def _f(value):
     return float(value) if value is not None else 0
 
 
+# Money-bearing fields on a payroll record, used to attach localized currency data.
+_PAYROLL_MONEY_FIELDS = ["grossPay", "deductions", "taxWithheld", "netPay", "bonus", "overtimePay"]
+
+
+def _active_locale():
+    """Resolve the request's locale, tolerant of no request context."""
+    try:
+        return l10n.resolve_locale_from_request(request)
+    except RuntimeError:
+        return None
+
+
+def _localize(record, money_fields):
+    """Attach a localization block resolved from the current request, if any."""
+    locale = _active_locale()
+    if not locale:
+        return record
+    return l10n.localize_record(record, money_fields, locale)
+
+
 def _parse_date(value):
     if not value:
         return None
@@ -38,7 +59,7 @@ def _parse_date(value):
 
 
 def serialize_payroll(p: PayrollRecord, employee: dict | None = None) -> dict:
-    return {
+    payload = {
         "id": p.id,
         "employeeId": p.employee_id,
         "employeeName": employee.get("name") if employee else None,
@@ -60,6 +81,7 @@ def serialize_payroll(p: PayrollRecord, employee: dict | None = None) -> dict:
         "createdAt": p.processed_at.isoformat() + "Z" if p.processed_at else None,
         "updatedAt": p.approved_at.isoformat() + "Z" if p.approved_at else p.processed_at.isoformat() + "Z" if p.processed_at else None,
     }
+    return _localize(payload, _PAYROLL_MONEY_FIELDS)
 
 
 def _paginate(items, page, limit):
@@ -286,6 +308,26 @@ def create_app() -> Flask:
             "totalNetPay": round(total_net, 2),
             "payrollHistory": _paginate(rows, page, limit),
         })
+
+    # ------------------------------------------------------------------ #
+    # Localization
+    # ------------------------------------------------------------------ #
+    @app.get("/api/localization/locales")
+    def list_locales():
+        return success({"locales": l10n.supported_locales(), "default": l10n.DEFAULT_LOCALE})
+
+    @app.get("/api/localization/currencies")
+    def list_currencies():
+        return success({"currencies": l10n.supported_currencies()})
+
+    @app.get("/api/localization/languages")
+    def list_languages():
+        return success({"languages": l10n.supported_languages()})
+
+    @app.get("/api/localization/resolve")
+    def resolve_locale_endpoint():
+        resolved = l10n.resolve_locale_from_request(request)
+        return success(l10n.locale_info(resolved))
 
     @app.errorhandler(404)
     def not_found(_):
